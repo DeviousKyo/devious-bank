@@ -112,8 +112,10 @@ namespace db
         // Sizes of the save files Gen 1-7 games keep on a 3DS (VC GB saves, XY, ORAS, SM, USUM).
         bool candidateSize(u64 size)
         {
-            return size == pksm::SaveSize::GB_INT || size == pksm::SaveSize::GB_JPN ||
-                   size == 0x65600 || size == 0x76000 || size == 0x6BE00 || size == 0x6CC00;
+            const u64 trailer = size & 0x3F;
+            const u64 data = size - trailer;
+            const bool gb = (data == pksm::SaveSize::GB_INT || data == pksm::SaveSize::GB_JPN)&& trailer <=0x30;
+           return gb || size == 0x65600 || size == 0x76000 || size == 0x6BE00 || size == 0x6CC00;
         }
 
         // Parses a file image. Returns the save only if it is Gen 1-7.
