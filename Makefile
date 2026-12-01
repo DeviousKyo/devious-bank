@@ -54,7 +54,7 @@ ICON			:=	assets/cia/icon.png
 # tools/bin (not committed); the art comes from tools/make_cia_art.ps1.
 VERSION_MAJOR	:=	1
 VERSION_MINOR	:=	0
-VERSION_MICRO	:=	0
+VERSION_MICRO	:=	1
 CIA_TOOLS		:=	tools/bin
 MAKEROM			:=	$(CIA_TOOLS)/makerom.exe
 BANNERTOOL		:=	$(CIA_TOOLS)/bannertool.exe
