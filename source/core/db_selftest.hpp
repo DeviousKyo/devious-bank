@@ -15,6 +15,6 @@ namespace db::selftest
     };
 
     // Runs every test. Never throws (catch everything per test). Touches no user data:
-    // file tests use only sdmc:/3ds/DB/selftest/ and delete it afterwards.
+    // file tests use only <root>/selftest/ and delete it afterwards.
     std::vector<Result> runAll();
 }

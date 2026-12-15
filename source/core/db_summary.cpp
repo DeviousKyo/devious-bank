@@ -1,5 +1,4 @@
-#include "ui/db_summary.hpp"
-#include "ui/db_icons.hpp"
+#include "core/db_summary.hpp"
 
 #include "enums/Ribbon.hpp"
 #include "utils/i18n.hpp"
@@ -56,6 +55,8 @@ namespace db::ui
                 case PkxFormat::PK5: return 649;
                 case PkxFormat::PK6: return 721;
                 case PkxFormat::PK7: return 809;
+                case PkxFormat::PK8: return 898;
+                case PkxFormat::PK9: return 1025;
                 default: return 0;
             }
         }
@@ -93,7 +94,7 @@ namespace db::ui
     {
         CellInfo c;
         c.format = slot.format;
-        c.locked = (slot.flags & SLOT_LOCKED) != 0;
+        c.locked = (slot.flags & SLOT_LOCKED) != 0 || slot.foreign();
         if (slot.empty())
         {
             return c;
@@ -199,6 +200,10 @@ namespace db::ui
             if (slot.flags & SLOT_CORRUPT)
             {
                 s.left.push_back("!! Checksum mismatch: slot locked");
+            }
+            if (slot.foreign())
+            {
+                s.left.push_back("Switch-only format: convert on the Switch first");
             }
 
             std::string ot = "OT: " + pk->otName();

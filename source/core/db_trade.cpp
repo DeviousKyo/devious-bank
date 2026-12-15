@@ -1,7 +1,10 @@
 #include "core/db_trade.hpp"
 #include "core/db_fs.hpp"
+#include "core/db_originals.hpp"
+#include "core/db_platform.hpp"
 
-#include <3ds.h>
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace db::trade
@@ -23,15 +26,35 @@ namespace db::trade
             return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
         }
 
-        // Identifies one offer: its format, length, bytes and the offering side's counter.
-        uint32_t offerId(const Slot& s, uint32_t counter)
+        // Identifies one offer: its slot count, the offering side's counter, and every slot's
+        // format, length and bytes.
+        uint32_t offerId(const Offer& o, uint32_t counter)
         {
             std::vector<uint8_t> v;
-            v.push_back((uint8_t)s.format);
-            put16(v, s.length);
+            v.push_back((uint8_t)o.size());
             put32(v, counter);
-            v.insert(v.end(), s.data.begin(), s.data.begin() + s.length);
+            for (const Slot& s : o)
+            {
+                v.push_back((uint8_t)s.format);
+                put16(v, s.length);
+                v.insert(v.end(), s.data.begin(), s.data.begin() + s.length);
+            }
             return fs::crc32(v.data(), v.size());
+        }
+
+        // At most `max` bytes, cut on a UTF-8 character boundary (never half a character).
+        std::string cutUtf8(const std::string& s, size_t max)
+        {
+            if (s.size() <= max)
+            {
+                return s;
+            }
+            size_t n = max;
+            while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) // s[n] continues a character
+            {
+                n--;
+            }
+            return s.substr(0, n);
         }
 
         const char* ext(PkxFormat f)
@@ -48,30 +71,53 @@ namespace db::trade
             }
         }
 
-        // Rebuilds and checks a Slot received from the partner. Never trusts the bytes:
-        // format, length, parse and checksum must all be right.
-        bool parseOffer(const net::Message& m, Slot& out, uint32_t& counter, std::string& why)
+        // Rebuilds and checks one slot of a partner's offer, starting at p[pos] and advancing
+        // pos past it. Never trusts the bytes: format, length, parse and checksum must all be
+        // right. An empty slot (format 0, length 0) means "send me a Pokemon here".
+        bool parseSlot(const std::vector<uint8_t>& p, size_t& pos, Slot& out, std::string& why)
         {
-            const auto& p = m.payload;
-            if (p.size() < 8)
+            if (p.size() - pos < 4)
             {
                 why = "Bad offer from partner";
                 return false;
             }
-            const uint8_t fmt  = p[0];
-            const uint16_t len = get16(&p[2]);
-            if (fmt < (uint8_t)PkxFormat::PK1 || fmt > (uint8_t)PkxFormat::PK7 ||
-                len > SLOT_DATA_MAX || p.size() != 8u + len ||
+            const uint8_t fmt  = p[pos];
+            const uint16_t len = get16(&p[pos + 2]);
+            pos += 4;
+            if (fmt == (uint8_t)PkxFormat::Empty)
+            {
+                if (len != 0)
+                {
+                    why = "Bad offer from partner";
+                    return false;
+                }
+                out = Slot{};
+                return true;
+            }
+            if (fmt > (uint8_t)PkxFormat::PK9)
+            {
+                why = "Partner sent Pokemon data this version can't read";
+                return false;
+            }
+            if (fmt > (uint8_t)MAX_FORMAT_HERE)
+            {
+                // The partner should have converted it down first (it knows our limit from
+                // HELLO); never take it here.
+                why = std::string("Partner offered a ") + formatName((PkxFormat)fmt) +
+                      ", which this system can't hold";
+                return false;
+            }
+            if (fmt < (uint8_t)PkxFormat::PK1 || len > SLOT_DATA_MAX || p.size() - pos < len ||
                 !validLength((PkxFormat)fmt, len))
             {
                 why = "Partner sent Pokemon data this version can't read";
                 return false;
             }
-            counter = get32(&p[4]);
             Slot s;
             s.format = (PkxFormat)fmt;
             s.length = len;
-            std::copy(p.begin() + 8, p.end(), s.data.begin());
+            std::copy(p.begin() + pos, p.begin() + pos + len, s.data.begin());
+            pos += len;
 
             std::unique_ptr<pksm::PKX> pk;
             try
@@ -96,11 +142,96 @@ namespace db::trade
             out = s;
             return true;
         }
+
+        // A whole OFFER message: u8 count (1 or BOX_SLOTS), u8 0, u32 counter, then the slots.
+        bool parseOffer(const net::Message& m, Offer& out, uint32_t& counter, std::string& why)
+        {
+            const auto& p = m.payload;
+            if (p.size() < 6 || (p[0] != 1 && p[0] != BOX_SLOTS))
+            {
+                why = "Bad offer from partner";
+                return false;
+            }
+            const int count = p[0];
+            counter         = get32(&p[2]);
+            Offer o(count);
+            size_t pos = 6;
+            for (int i = 0; i < count; i++)
+            {
+                if (!parseSlot(p, pos, o[i], why))
+                {
+                    if (count > 1) why = "Box slot " + std::to_string(i + 1) + ": " + why;
+                    return false;
+                }
+            }
+            if (pos != p.size())
+            {
+                why = "Bad offer from partner";
+                return false;
+            }
+            out = std::move(o);
+            return true;
+        }
+    }
+
+    bool sameOffer(const Offer& a, const Offer& b)
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++)
+        {
+            if (a[i].format != b[i].format || a[i].length != b[i].length ||
+                !std::equal(
+                    a[i].data.begin(), a[i].data.begin() + a[i].length, b[i].data.begin()))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int pokemonCount(const Offer& o)
+    {
+        int n = 0;
+        for (const Slot& s : o) n += s.empty() ? 0 : 1;
+        return n;
+    }
+
+    // ---- room name -----------------------------------------------------------------------
+
+    std::string loadRoomName()
+    {
+        const std::string path = std::string(fs::ROOT_DIR) + "/room.txt";
+        auto bytes             = fs::readFile(path, 256);
+        if (!bytes)
+        {
+            return "";
+        }
+        std::string s(bytes->begin(), bytes->end());
+        // One line of printable text; anything else (a damaged file) is dropped.
+        s = s.substr(0, s.find_first_of("\r\n"));
+        for (char c : s)
+        {
+            if ((uint8_t)c < 0x20)
+            {
+                return "";
+            }
+        }
+        return cutUtf8(s, ROOM_NAME_MAX);
+    }
+
+    void saveRoomName(const std::string& name)
+    {
+        fs::mkdirs(fs::ROOT_DIR);
+        const std::string s = cutUtf8(name, ROOM_NAME_MAX);
+        // Best effort: a lost room name only means typing it again.
+        (void)fs::writeFileAtomic(
+            std::string(fs::ROOT_DIR) + "/room.txt", (const uint8_t*)s.data(), s.size());
     }
 
     // ---- construction ------------------------------------------------------------------
 
-    std::unique_ptr<Session> Session::host(const std::string& myName, std::string& err)
+    std::unique_ptr<Session> Session::host(
+        const std::string& myName, const std::string& roomName, std::string& err)
     {
         if (!net::available() && !net::start(err))
         {
@@ -114,6 +245,7 @@ namespace db::trade
         std::unique_ptr<Session> s(new Session());
         s->myRole = Role::Host;
         s->myName = myName;
+        s->room   = cutUtf8(roomName.empty() ? myName : roomName, ROOM_NAME_MAX);
         s->beacon = std::make_unique<net::Beacon>();
         if (!s->beacon->open() || !s->conn.listen(err))
         {
@@ -203,11 +335,11 @@ namespace db::trade
     {
         // poll() also reads, so this can queue partner messages in the inbox; they are only
         // handled by update(), never here.
-        const uint64_t until = osGetTime() + ms;
-        while (conn.connected() && conn.pendingSend() && osGetTime() < until)
+        const uint64_t until = platform::nowMs() + ms;
+        while (conn.connected() && conn.pendingSend() && platform::nowMs() < until)
         {
             conn.poll();
-            svcSleepThread(10 * 1000 * 1000LL); // 10 ms
+            platform::sleepMs(10);
         }
     }
 
@@ -215,7 +347,7 @@ namespace db::trade
     {
         // Only the clocks and a PING: no protocol state changes, so this is safe in any
         // phase (also right after a commit, before or after completeCommit()).
-        const uint64_t now = osGetTime();
+        const uint64_t now = platform::nowMs();
         lastHeard          = now;
         lastPingSent       = now;
         if (conn.connected())
@@ -245,7 +377,7 @@ namespace db::trade
         }
         if (state == Phase::Waiting && myRole == Role::Host && beacon)
         {
-            beacon->tick(myName);
+            beacon->tick(room);
         }
         if (discovery)
         {
@@ -263,9 +395,9 @@ namespace db::trade
             if (!helloSent)
             {
                 sendHello();
-                lastHeard = osGetTime(); // start the silence clock at connect
+                lastHeard = platform::nowMs(); // start the silence clock at connect
             }
-            const uint64_t now = osGetTime();
+            const uint64_t now = platform::nowMs();
             if (now - lastPingSent >= 2000)
             {
                 conn.send(MSG_PING, nullptr, 0);
@@ -286,7 +418,7 @@ namespace db::trade
         // until the UI has applied this trade, so they can't overwrite what is being applied.
         while (state != Phase::Ended && state != Phase::Committed && conn.receive(m))
         {
-            lastHeard = osGetTime();
+            lastHeard = platform::nowMs();
             handle(m);
             if (state == Phase::Trading)
             {
@@ -310,7 +442,7 @@ namespace db::trade
         if (conn.connected() && state != Phase::Ended && state != Phase::Committed && !isLocked)
         {
             const uint64_t limit = partnerSaving ? 90000 : 15000;
-            if (osGetTime() - lastHeard > limit)
+            if (platform::nowMs() - lastHeard > limit)
             {
                 end("Lost contact with your partner");
                 return;
@@ -329,6 +461,7 @@ namespace db::trade
         const std::string name = myName.substr(0, 16);
         p.push_back((uint8_t)name.size());
         p.insert(p.end(), name.begin(), name.end());
+        p.push_back((uint8_t)MAX_FORMAT_HERE); // what the partner may send us
         conn.send(MSG_HELLO, p.data(), (uint16_t)p.size());
         helloSent = true;
     }
@@ -350,6 +483,16 @@ namespace db::trade
                 }
                 const size_t n = std::min<size_t>(m.payload[2], m.payload.size() - 3);
                 partner.assign((const char*)m.payload.data() + 3, n);
+                // The partner's newest format follows the name (PK7 if missing or odd).
+                partnerMax = PkxFormat::PK7;
+                if (m.payload.size() > 3 + n)
+                {
+                    const uint8_t f = m.payload[3 + n];
+                    if (f >= (uint8_t)PkxFormat::PK7 && f <= (uint8_t)PkxFormat::PK9)
+                    {
+                        partnerMax = (PkxFormat)f;
+                    }
+                }
                 helloReceived = true;
                 if (state == Phase::Connecting)
                 {
@@ -359,13 +502,13 @@ namespace db::trade
             }
             case MSG_OFFER:
             {
-                Slot s;
+                Offer o;
                 uint32_t counter = 0;
                 std::string why;
                 resetConfirmations(); // the pair changed (also unlocks: we can't commit it)
-                if (parseOffer(m, s, counter, why))
+                if (parseOffer(m, o, counter, why))
                 {
-                    theirs        = s;
+                    theirs        = std::move(o);
                     theirsCounter = counter;
                     reevaluatePartnerOffer();
                 }
@@ -427,7 +570,7 @@ namespace db::trade
 
     // ---- offers ----------------------------------------------------------------------------
 
-    void Session::setAcceptCheck(std::function<bool(const Slot&, std::string&)> f)
+    void Session::setAcceptCheck(std::function<bool(const Offer&, std::string&)> f)
     {
         acceptCheck = std::move(f);
         reevaluatePartnerOffer();
@@ -441,7 +584,15 @@ namespace db::trade
         {
             return;
         }
-        if (acceptCheck && !acceptCheck(*theirs, theirsProblem))
+        if (mine && mine->size() != theirs->size())
+        {
+            theirsProblem = isBox(*theirs) ? "They offered a whole box: press X to offer yours"
+                                           : "They offered one slot: offer one slot too (A)";
+            return;
+        }
+        // Only judged against my offer once I've made one (the accept check looks at where
+        // the Pokemon would land, which my offer decides).
+        if (mine && acceptCheck && !acceptCheck(*theirs, theirsProblem))
         {
             return;
         }
@@ -449,6 +600,32 @@ namespace db::trade
     }
 
     bool Session::offer(const Slot& s, std::string& why)
+    {
+        if (s.empty() && !s.writable())
+        {
+            why = "That slot can't receive a Pokemon";
+            return false;
+        }
+        return sendOffer(Offer{s}, why);
+    }
+
+    bool Session::offerBox(const Offer& box, std::string& why)
+    {
+        if (!isBox(box))
+        {
+            why = "Not a whole box";
+            return false;
+        }
+        if (pokemonCount(box) == 0 && std::none_of(box.begin(), box.end(),
+                                          [](const Slot& s) { return s.writable(); }))
+        {
+            why = "This box can't send or receive anything";
+            return false;
+        }
+        return sendOffer(box, why);
+    }
+
+    bool Session::sendOffer(Offer o, std::string& why)
     {
         if (state != Phase::Trading)
         {
@@ -460,22 +637,50 @@ namespace db::trade
             why = "Locked in: waiting for your partner";
             return false;
         }
-        if (s.empty() || !s.movable() || !validLength(s.format, s.length))
+        for (size_t i = 0; i < o.size(); i++)
         {
-            why = "That Pokemon can't be traded";
+            const Slot& s = o[i];
+            // Empty slots receive; a locked empty one (e.g. slots 21-30 of an international
+            // Gen 1/2 box) can still be part of a box as long as nothing lands in it, which
+            // the accept check makes sure of. Damaged Pokemon never move.
+            if (!s.empty() && (!s.movable() || !validLength(s.format, s.length)))
+            {
+                why = o.size() > 1 ? "Slot " + std::to_string(i + 1) +
+                                         " holds a Pokemon that can't be traded (damaged?)"
+                                   : "That Pokemon can't be traded";
+                return false;
+            }
+            // Never send the partner a format it can't hold (a PK8/PK9 to a 3DS): it must be
+            // converted down first.
+            if (s.format > partnerMax)
+            {
+                why = std::string(o.size() > 1 ? "Slot " + std::to_string(i + 1) + ": " : "") +
+                      formatName(s.format) + " must be converted to " + formatName(partnerMax) +
+                      " or below for your partner first";
+                return false;
+            }
+        }
+        std::vector<uint8_t> p;
+        p.push_back((uint8_t)o.size());
+        p.push_back(0);
+        put32(p, nextCounter + 1);
+        for (const Slot& s : o)
+        {
+            p.push_back((uint8_t)s.format);
+            p.push_back(0);
+            put16(p, s.length);
+            p.insert(p.end(), s.data.begin(), s.data.begin() + s.length);
+        }
+        if (p.size() > net::MAX_PAYLOAD)
+        {
+            why = "Offer too large to send";
             return false;
         }
         resetConfirmations();
-        mine        = s;
+        mine        = std::move(o);
         mineCounter = ++nextCounter;
-        std::vector<uint8_t> p;
-        p.push_back((uint8_t)s.format);
-        p.push_back(0);
-        put16(p, s.length);
-        put32(p, mineCounter);
-        p.insert(p.end(), s.data.begin(), s.data.begin() + s.length);
         conn.send(MSG_OFFER, p.data(), (uint16_t)p.size());
-        reevaluatePartnerOffer(); // my slot changed, so what I can receive may change
+        reevaluatePartnerOffer(); // my slots changed, so what I can receive may change
         return true;
     }
 
@@ -499,7 +704,17 @@ namespace db::trade
         }
         if (!mine || !theirs)
         {
-            why = "Both of you need to offer a Pokemon first";
+            why = "Both of you need to make an offer first";
+            return false;
+        }
+        if (mine->size() != theirs->size())
+        {
+            why = "Offer the same kind: one slot each, or a whole box each";
+            return false;
+        }
+        if (pokemonCount(*mine) == 0 && pokemonCount(*theirs) == 0)
+        {
+            why = "Nothing to trade: at least one of you has to offer a Pokemon";
             return false;
         }
         if (!theirsOk)
@@ -534,25 +749,44 @@ namespace db::trade
 
     void Session::tryLock()
     {
-        if (isLocked || !iConfirmed || !theyConfirmed || !mine || !theirs || !theirsOk)
+        if (isLocked || !iConfirmed || !theyConfirmed || !mine || !theirs || !theirsOk ||
+            mine->size() != theirs->size() ||
+            (pokemonCount(*mine) == 0 && pokemonCount(*theirs) == 0))
         {
             return;
         }
 
-        // Write both Pokemon to the SD card BEFORE promising anything to the partner.
+        // Write every Pokemon that moves to the SD card BEFORE promising anything to the
+        // partner: sent.pkN / received.pkN, or sent_NN / received_NN (box slot) for a box.
         std::string dir = std::string(TRADE_LOG_DIR) + "/" + fs::timestamp() + "_" +
                           fs::sanitize(partner.empty() ? "partner" : partner);
-        const bool ok = fs::mkdirs(dir) &&
-                        fs::writeFileVerified(dir + "/sent." + ext(mine->format),
-                            mine->data.data(), mine->length) &&
-                        fs::writeFileVerified(dir + "/received." + ext(theirs->format),
-                            theirs->data.data(), theirs->length);
+        bool ok = fs::mkdirs(dir);
+        const bool box = isBox(*mine);
+        for (size_t i = 0; ok && i < mine->size(); i++)
+        {
+            char num[16] = "";
+            if (box) std::snprintf(num, sizeof(num), "_%02u", (unsigned)(i + 1));
+            const Slot& s = (*mine)[i];
+            const Slot& r = (*theirs)[i];
+            if (!s.empty())
+            {
+                ok = fs::writeFileVerified(
+                    dir + "/sent" + num + "." + ext(s.format), s.data.data(), s.length);
+            }
+            if (ok && !r.empty())
+            {
+                ok = fs::writeFileVerified(
+                    dir + "/received" + num + "." + ext(r.format), r.data.data(), r.length) &&
+                     // First time here: keep its original bytes for good (db_originals).
+                     originals::archive(r, "Traded from " + (partner.empty() ? "partner" : partner));
+            }
+        }
         if (!ok)
         {
             // Without the safety copy, don't trade. Confirmations are final for a pair, so
             // back out the only safe way: withdraw the offer (a new pair if re-offered).
             withdraw();
-            theirsProblem = "Couldn't write the trade log to the SD card; offer withdrawn";
+            theirsProblem = "Couldn't write the trade log / originals archive to the SD card; offer withdrawn";
             return;
         }
         logPath  = dir;

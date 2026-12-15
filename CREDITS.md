@@ -45,6 +45,24 @@ uploader's set for Red through Ultra Moon, plus FireRed (icon 5489) from another
 the same style. Black 2 uses an icon supplied by the project owner. Scaled to 84x84 by
 `tools/convert_gameart.ps1`. Artwork is © its respective owners.
 
+## Switch build — `switch/`
+The Switch app links these libraries from devkitPro's package repository:
+- **libnx** — switchbrew, ISC license: <https://github.com/switchbrew/libnx>
+- **SDL2, SDL2_image, SDL2_ttf** — Sam Lantinga and contributors, zlib license:
+  <https://www.libsdl.org>
+- **FreeType** — FreeType Project License. Portions of this software are copyright © 2024
+  The FreeType Project (<https://freetype.org>). All rights reserved.
+- **HarfBuzz** — MIT license: <https://github.com/harfbuzz/harfbuzz>
+- **libjpeg-turbo** — IJG / BSD licenses. This software is based in part on the work of the
+  Independent JPEG Group.
+- **libpng**, **zlib**, **bzip2**, **libwebp** (BSD), **Mesa** (MIT), **libdrm_nouveau** (MIT)
+
+### Noto Sans — `switch/romfs/font/`
+Copyright 2022 The Noto Project Authors (<https://github.com/notofonts/latin-greek-cyrillic>),
+licensed under the SIL Open Font License 1.1 (`switch/romfs/font/OFL.txt`, also shipped
+inside the app). Bundled because the console's shared font comes from firmware an emulator
+may not have.
+
 ## Trademarks
 Pokémon and all related names and images are trademarks and © of Nintendo, Game Freak and
 Creatures Inc.

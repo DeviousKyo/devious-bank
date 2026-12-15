@@ -55,7 +55,7 @@ namespace db::ui
         inline constexpr u32 CARD_SEL   = rgba(0x31, 0x37, 0x52);
 
         // Generation accents
-        inline constexpr u32 GEN[8] = {
+        inline constexpr u32 GEN[10] = {
             rgba(0x9B, 0x6B, 0xD6), // 0: bank
             rgba(0xE0, 0x5A, 0x5A), // Gen 1 red
             rgba(0xD9, 0xA9, 0x3A), // Gen 2 gold
@@ -64,6 +64,8 @@ namespace db::ui
             rgba(0x8A, 0x8F, 0xA0), // Gen 5 gray
             rgba(0x3F, 0xB8, 0xB0), // Gen 6 teal
             rgba(0xE9, 0x87, 0x3A), // Gen 7 orange
+            rgba(0xC0, 0x4F, 0x8A), // Gen 8 magenta (PK8, Switch only)
+            rgba(0xD6, 0x4A, 0x3E), // Gen 9 scarlet (PK9, Switch only)
         };
     }
 

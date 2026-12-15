@@ -1,13 +1,11 @@
 #include "core/db_net.hpp"
-
-#include <3ds.h>
+#include "core/db_platform.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <malloc.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -17,7 +15,6 @@ namespace db::net
 {
     namespace
     {
-        constexpr u32 SOC_BUFFER_SIZE        = 0x100000;
         constexpr uint64_t BEACON_INTERVAL   = 1000;
         constexpr uint64_t PEER_TIMEOUT      = 5000;
         constexpr uint64_t CONNECT_TIMEOUT   = 8000;
@@ -26,8 +23,7 @@ namespace db::net
         constexpr char BEACON_TAG[]          = "DVBK-TRADE"; // sent with its terminating '\0'
         constexpr size_t BEACON_TAG_SIZE     = sizeof(BEACON_TAG);
 
-        u32* socBuffer = nullptr;
-        bool socReady  = false;
+        bool netReady = false;
 
         bool wouldBlock(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == EINTR; }
 
@@ -61,20 +57,8 @@ namespace db::net
 
         in_addr broadcastAddress()
         {
-            in_addr ip{}, mask{}, bcast{};
-            if (SOCU_GetIPInfo(&ip, &mask, &bcast) == 0)
-            {
-                if (bcast.s_addr != 0)
-                {
-                    return bcast;
-                }
-                if (ip.s_addr != 0 && mask.s_addr != 0)
-                {
-                    bcast.s_addr = ip.s_addr | ~mask.s_addr;
-                    return bcast;
-                }
-            }
-            bcast.s_addr = htonl(INADDR_BROADCAST);
+            in_addr bcast{};
+            bcast.s_addr = platform::broadcastIpv4();
             return bcast;
         }
 
@@ -89,54 +73,29 @@ namespace db::net
 
     bool start(std::string& err)
     {
-        if (socReady)
+        if (netReady)
         {
             return true;
         }
-        socBuffer = static_cast<u32*>(memalign(0x1000, SOC_BUFFER_SIZE));
-        if (!socBuffer)
-        {
-            err = "Wi-Fi unavailable (out of memory)";
-            return false;
-        }
-        Result rc = socInit(socBuffer, SOC_BUFFER_SIZE);
-        if (R_FAILED(rc))
-        {
-            free(socBuffer);
-            socBuffer = nullptr;
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "Wi-Fi unavailable (0x%08lX)", (unsigned long)rc);
-            err = buf;
-            return false;
-        }
-        socReady = true;
-        return true;
+        netReady = platform::netInit(err);
+        return netReady;
     }
 
     void stop()
     {
-        if (socReady)
-        {
-            socExit();
-            socReady = false;
-        }
-        if (socBuffer)
-        {
-            // Only safe to free once socExit() has returned the block to us.
-            free(socBuffer);
-            socBuffer = nullptr;
-        }
+        platform::netExit();
+        netReady = false;
     }
 
-    bool available() { return socReady; }
+    bool available() { return netReady; }
 
     std::string localIp()
     {
-        if (!socReady)
+        if (!netReady)
         {
             return "";
         }
-        long id = gethostid();
+        const uint32_t id = platform::ipv4();
         if (id == 0)
         {
             return "";
@@ -174,7 +133,7 @@ namespace db::net
         {
             return;
         }
-        uint64_t now = osGetTime();
+        uint64_t now = platform::nowMs();
         if (lastSend != 0 && now - lastSend < BEACON_INTERVAL)
         {
             return;
@@ -230,7 +189,7 @@ namespace db::net
             return;
         }
         const std::string self = localIp();
-        uint64_t now           = osGetTime();
+        uint64_t now           = platform::nowMs();
 
         uint8_t packet[256];
         for (;;)
@@ -358,7 +317,7 @@ namespace db::net
         if (errno == EINPROGRESS || errno == EALREADY || wouldBlock(errno))
         {
             state   = State::Connecting;
-            started = osGetTime();
+            started = platform::nowMs();
             return true;
         }
         err = "Couldn't reach " + ip + " (error " + std::to_string(errno) + ")";
@@ -426,7 +385,7 @@ namespace db::net
             }
             if (state == State::Connecting)
             {
-                if (osGetTime() - started > CONNECT_TIMEOUT)
+                if (platform::nowMs() - started > CONNECT_TIMEOUT)
                 {
                     fail("Couldn't reach " + peer + " (timed out)");
                 }
@@ -479,7 +438,7 @@ namespace db::net
         {
             // Stamped at read time: after a long stall in the main loop this is "now", so
             // the partner isn't taken for silent just because we weren't listening.
-            lastRx = osGetTime();
+            lastRx = platform::nowMs();
         }
 
         // Split complete frames off the front of inBuf.

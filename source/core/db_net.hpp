@@ -19,9 +19,9 @@ namespace db::net
     inline constexpr uint16_t TRADE_PORT  = 47211;
     inline constexpr uint16_t BEACON_PORT = 47212;
     inline constexpr uint32_t MAGIC       = 0x54425644; // "DVBT"
-    inline constexpr uint16_t MAX_PAYLOAD = 1024;
+    inline constexpr uint16_t MAX_PAYLOAD = 16384; // a whole box of PK9s is ~10 KB
 
-    // Starts / stops the SOC service (socket buffer allocated here, freed in stop()).
+    // Starts / stops the system socket service (db::platform::netInit / netExit).
     // stop() is safe to call even if start() failed or was never called.
     bool start(std::string& err);
     void stop();
@@ -39,11 +39,11 @@ namespace db::net
     struct Peer
     {
         std::string ip;
-        std::string name;   // trainer name sent in the beacon (may be empty)
-        uint64_t lastSeen;  // osGetTime() ms
+        std::string name;   // room name sent in the beacon (may be empty)
+        uint64_t lastSeen;  // platform::nowMs() ms
     };
 
-    // Host side: broadcasts "DVBK-TRADE\0<name>" to BEACON_PORT about once a second.
+    // Host side: broadcasts "DVBK-TRADE\0<room name>" to BEACON_PORT about once a second.
     class Beacon
     {
     public:
@@ -104,7 +104,7 @@ namespace db::net
         [[nodiscard]] const std::string& peerIp() const { return peer; }
         // True while queued bytes haven't been handed to the network yet.
         [[nodiscard]] bool pendingSend() const { return !outBuf.empty(); }
-        // osGetTime() of the last poll() that read any bytes from the partner (0 if none
+        // platform::nowMs() of the last poll() that read any bytes from the partner (0 if none
         // yet). Proof of life, even before those bytes make up a whole message.
         [[nodiscard]] uint64_t lastReceiveTime() const { return lastRx; }
 
@@ -132,7 +132,7 @@ namespace db::net
         int listenSock   = -1;
         int sock         = -1;
         uint64_t started = 0;
-        uint64_t lastRx  = 0; // osGetTime() when bytes last arrived
+        uint64_t lastRx  = 0; // platform::nowMs() when bytes last arrived
         uint32_t target  = 0; // guest: host address (network byte order), to re-check connect
         std::string err;
         std::string peer;

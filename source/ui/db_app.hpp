@@ -15,8 +15,9 @@
 //   Message: modal text, A/B returns to the previous state
 //   Credits (X on GameSelect): attributions required by the GPLv3 7b terms
 //   TradeWait / Trade (START menu -> Trade): local Wi-Fi trading with another system
-//     running Devious Bank. A offer the Pokemon under the cursor, Y confirm, B withdraw /
-//     leave. Both must confirm; then the Pokemon swap and both sides save.
+//     running Devious Bank (3DS or Switch). The host names the room first. A offers the
+//     slot under the cursor: a Pokemon, or an empty slot to receive a one-way transfer.
+//     Y confirm, B withdraw / leave. Both must confirm; then both sides apply and save.
 //
 // Cursor color shows the mode: yellow pointing, cyan selecting, green holding one
 // Pokemon, pink holding a group.
@@ -30,7 +31,7 @@
 #include "ui/db_gfx.hpp"
 #include "ui/db_icons.hpp"
 #include "ui/db_snow.hpp"
-#include "ui/db_summary.hpp"
+#include "core/db_summary.hpp"
 
 #include <array>
 #include <memory>
@@ -124,6 +125,10 @@ namespace db
         void applyTrade();         // called when both sides committed
         void leaveTrade(std::string message, bool error);
         void refreshTradeInfo();
+        // What my offer's slot(s) hold right now (one slot, or the whole box).
+        [[nodiscard]] trade::Offer currentOffer();
+        [[nodiscard]] bool offerIntact();
+        void offerHere(bool wholeBox); // A: this slot, X: this whole box
         void renderTradeWait();
         void renderTradeTop();
         [[nodiscard]] std::string trainerName() const;
@@ -218,9 +223,11 @@ namespace db
         // and cached display info for both offers.
         std::unique_ptr<trade::Session> tradeSession;
         std::optional<SlotRef> tradeRef;
+        bool tradeBox  = false; // the offer is the whole box tradeRef->box
         int peerCursor = 0;
-        std::optional<Slot> shownMine, shownTheirs;
-        ui::Summary tradeMineInfo, tradeTheirsInfo;
+        std::optional<trade::Offer> shownMine, shownTheirs;
+        ui::Summary tradeMineInfo, tradeTheirsInfo;                  // single-slot offers
+        std::array<int, BOX_SLOTS> tradeMineIcons{}, tradeTheirsIcons{}; // box offers
 
         // Display caches: parsing 30 Pokemon every frame is wasteful on Old 3DS.
         bool cellsValid = false;

@@ -74,18 +74,24 @@ namespace db
             err = "Not a Devious Bank file";
             return false;
         }
-        if (rd16(&file[4]) != VERSION)
+        const uint16_t version = rd16(&file[4]);
+        if (version != 1 && version != VERSION)
         {
-            err = "Unsupported bank version " + std::to_string(rd16(&file[4]));
+            err = "Unsupported bank version " + std::to_string(version) +
+                  " (made by a newer Devious Bank?)";
             return false;
         }
-        const uint16_t count = rd16(&file[6]);
-        if (rd32(&file[8]) != SLOT_RECORD_SIZE || count == 0 || count > MAX_BOXES)
+        // Version 1 records hold 232 data bytes, version 2 hold SLOT_DATA_MAX.
+        const size_t recordSize = version == 1 ? V1_SLOT_RECORD_SIZE : SLOT_RECORD_SIZE;
+        const size_t dataSize   = recordSize - 4;
+        const size_t boxSize    = BOX_NAME_SIZE + BOX_SLOTS * recordSize;
+        const uint16_t count    = rd16(&file[6]);
+        if (rd32(&file[8]) != recordSize || count == 0 || count > MAX_BOXES)
         {
             err = "Bank header is invalid";
             return false;
         }
-        if (file.size() != HEADER_SIZE + count * BOX_RECORD_SIZE)
+        if (file.size() != HEADER_SIZE + count * boxSize)
         {
             err = "Bank file size is wrong (truncated?)";
             return false;
@@ -107,11 +113,11 @@ namespace db
                 const uint8_t fmt = p[0];
                 s.flags           = p[1];
                 s.length          = rd16(p + 2);
-                std::memcpy(s.data.data(), p + 4, SLOT_DATA_MAX);
-                if (fmt > (uint8_t)PkxFormat::PK7)
+                std::memcpy(s.data.data(), p + 4, dataSize); // the rest stays zero
+                if (fmt > (uint8_t)PkxFormat::PK9 || (version == 1 && fmt > (uint8_t)PkxFormat::PK7))
                 {
                     // Unknown format from a future version: keep bytes, lock the slot.
-                    s.format = PkxFormat::PK7;
+                    s.format = PkxFormat::PK9;
                     s.flags |= SLOT_CORRUPT;
                 }
                 else
@@ -122,24 +128,26 @@ namespace db
                         s.flags |= SLOT_CORRUPT;
                     }
                 }
-                if (s.length > SLOT_DATA_MAX)
+                if (s.length > dataSize)
                 {
-                    s.length = SLOT_DATA_MAX;
+                    s.length = (uint16_t)dataSize;
                     s.flags |= SLOT_CORRUPT;
                 }
-                p += SLOT_RECORD_SIZE;
+                p += recordSize;
             }
         }
-        boxes = std::move(loaded);
+        boxes         = std::move(loaded);
+        loadedVersion = version;
         return true;
     }
 
     bool Bank::load(const std::string& filePath, std::string& err)
     {
-        path       = filePath;
-        last       = Rollback{}; // a rollback only ever applies to the file it was saved to
-        isDirty    = false;
-        isReadOnly = false;
+        path          = filePath;
+        last          = Rollback{}; // a rollback only ever applies to the file it was saved to
+        isDirty       = false;
+        isReadOnly    = false;
+        loadedVersion = VERSION;
         roReason.clear();
 
         const bool mainExists = fs::exists(path);
@@ -255,6 +263,54 @@ namespace db
         next.valid = true;
         last       = std::move(next);
         isDirty    = false;
+        return true;
+    }
+
+    bool Bank::upgradeIfNeeded(std::string& err)
+    {
+        if (!needsUpgrade())
+        {
+            return true;
+        }
+        // Moves made before the upgrade would be saved with it; there are none at startup,
+        // which is where the apps call this.
+        const std::vector<uint8_t> expected = serialize(); // exactly what save() writes
+        if (!save(err)) // backs up the version 1 file first (first save of the session)
+        {
+            err = "Couldn't upgrade the bank file (it was left as it was): " + err;
+            return false;
+        }
+        // Verify: the new file must read back to exactly the same Pokemon.
+        auto back = fs::readFile(path, HEADER_SIZE + MAX_BOXES * BOX_RECORD_SIZE);
+        Bank check;
+        std::string checkErr;
+        if (!back || *back != expected || !check.deserialize(*back, checkErr) ||
+            check.boxCount() != boxCount())
+        {
+            std::string rbErr;
+            rollbackLastSave(rbErr); // put the version 1 file back
+            err = "The upgraded bank file didn't verify, so the old one was put back" +
+                  (rbErr.empty() ? std::string() : " (" + rbErr + ")");
+            return false;
+        }
+        for (int b = 0; b < boxCount(); b++)
+        {
+            for (int s = 0; s < BOX_SLOTS; s++)
+            {
+                const Slot& x = boxes[b].slots[s];
+                const Slot& y = check.boxes[b].slots[s];
+                if (x.format != y.format || x.flags != y.flags || x.length != y.length ||
+                    x.data != y.data)
+                {
+                    std::string rbErr;
+                    rollbackLastSave(rbErr);
+                    err = "The upgraded bank file didn't match, so the old one was put back";
+                    return false;
+                }
+            }
+        }
+        last          = Rollback{}; // nothing to undo: the upgrade is not a user save
+        loadedVersion = VERSION;
         return true;
     }
 

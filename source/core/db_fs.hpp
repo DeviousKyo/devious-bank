@@ -10,11 +10,19 @@
 
 namespace db::fs
 {
-    // Root folder for everything Devious Bank writes to the SD card.
-    inline constexpr const char* ROOT_DIR    = "sdmc:/3ds/DB";
-    inline constexpr const char* BACKUP_DIR  = "sdmc:/3ds/DB/backups";
-    inline constexpr const char* SAVES_DIR   = "sdmc:/3ds/DB/saves";
-    inline constexpr const char* BANK_PATH   = "sdmc:/3ds/DB/bank.dbk";
+    // Root folder for everything Devious Bank writes to the SD card:
+    // sdmc:/3ds/DB on 3DS, sdmc:/switch/DB on Switch. The files inside are the same format,
+    // so a bank.dbk can be copied from one system to the other.
+#if defined(__SWITCH__)
+#define DB_ROOT_DIR "sdmc:/switch/DB"
+#else
+#define DB_ROOT_DIR "sdmc:/3ds/DB"
+#endif
+    inline constexpr const char* ROOT_DIR      = DB_ROOT_DIR;
+    inline constexpr const char* BACKUP_DIR    = DB_ROOT_DIR "/backups";
+    inline constexpr const char* SAVES_DIR     = DB_ROOT_DIR "/saves";
+    inline constexpr const char* BANK_PATH     = DB_ROOT_DIR "/bank.dbk";
+    inline constexpr const char* TRADE_LOG_DIR = DB_ROOT_DIR "/trades";
 
     // Closes the FILE* when it goes out of scope, so early returns never leak handles.
     class File

@@ -5,6 +5,8 @@
 // 8 KB each, ~240 KB) are resident at once instead of all 810.
 #pragma once
 
+#include "core/db_summary.hpp"
+
 #include <3ds.h>
 #include <citro2d.h>
 
@@ -14,9 +16,7 @@
 
 namespace db::ui
 {
-    inline constexpr int ICON_NONE = -1;   // empty slot / unreadable data
-    inline constexpr int ICON_EGG  = 1000; // romfs:/gfx/pkm/egg.t3x
-
+    // ICON_NONE / ICON_EGG come from core/db_summary.hpp.
     class IconCache
     {
     public:

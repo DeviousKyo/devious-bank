@@ -144,9 +144,13 @@ namespace db::fs
 
     std::string timestamp()
     {
-        // The 3DS RTC is local time; libctru reports it as if it were UTC.
         time_t now = time(nullptr);
+#if defined(__SWITCH__)
+        struct tm* t = localtime(&now);
+#else
+        // The 3DS RTC is local time; libctru reports it as if it were UTC.
         struct tm* t = gmtime(&now);
+#endif
         char buf[32];
         std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", t);
         return buf;

@@ -3,9 +3,13 @@
 // Flow
 //   1. Host waits (broadcasting a beacon); guest browses, picks the host, connects.
 //      Both send HELLO (protocol version + trainer name).
-//   2. Each side OFFERs one Pokemon: its raw decrypted bytes (the same record a bank slot
-//      holds). The receiver validates them (format, length, parse, checksum) and checks it
-//      could take that Pokemon in the slot it is offering from (generation rules).
+//   2. Each side OFFERs either one slot or a whole box (30 slots, matched by position: my
+//      slot 1 goes to their slot 1, and so on). A slot is a Pokemon's raw decrypted bytes
+//      (the same record a bank slot holds) or EMPTY, meaning "send me a Pokemon here" - so a
+//      single empty slot is a one-way transfer, and a box can send, receive or both. The
+//      receiver validates every Pokemon (format, length, parse, checksum) and checks it could
+//      take each one where it would land (generation rules). Both sides must offer the same
+//      kind (slot or box), and offers where nothing moves can't be confirmed.
 //   3. Each side CONFIRMs the pair it sees: CONFIRM carries the ids of both offers, so a
 //      confirmation only counts for that exact pair. An offer's id is CRC32 of its bytes
 //      plus a per-offer counter, so re-offering the same Pokemon is still a new pair.
@@ -17,14 +21,17 @@
 //      change its offer. A side commits only when it is locked AND has the partner's
 //      READY for the same pair, so a late offer change can never make the two sides
 //      commit different trades.
-//   5. On commit the UI swaps the received Pokemon into the offered slot and saves.
+//   5. On commit the UI puts the received slot(s) where its offer came from - all of a box
+//      or none of it - and saves.
 //
-// The trade log (sdmc:/3ds/DB/trades/<time>/sent.pkN + received.pkN) exists because no
-// network protocol can make two machines commit atomically: if the link drops in the
-// instant between the two READYs, one side may commit and the other not. Whatever happens,
-// both Pokemon are on the SD card of each system that locked, as standard .pkN files.
+// The trade log (<root>/trades/<time>/sent.pkN + received.pkN, or sent_NN / received_NN
+// numbered by box slot for a box; root per db_fs.hpp) exists because no network protocol can
+// make two machines commit atomically: if the link drops in the instant between the two
+// READYs, one side may commit and the other not. Whatever happens, every Pokemon that moves
+// is on the SD card of each system that locked, as standard .pkN files.
 #pragma once
 
+#include "core/db_fs.hpp"
 #include "core/db_net.hpp"
 #include "core/db_slot.hpp"
 
@@ -36,13 +43,25 @@
 
 namespace db::trade
 {
-    inline constexpr uint16_t PROTOCOL_VERSION = 1;
-    inline constexpr const char* TRADE_LOG_DIR = "sdmc:/3ds/DB/trades";
+    // 2: empty offers (transfers) and room names. 3: box offers. 4: PK8/PK9, HELLO says the
+    // newest format each side can hold, and messages up to net::MAX_PAYLOAD = 16 KB. Older
+    // builds refuse a newer partner with "a different version of Devious Bank" instead of
+    // misreading its offers.
+    inline constexpr uint16_t PROTOCOL_VERSION = 4;
+    using fs::TRADE_LOG_DIR; // <root>/trades (db_fs.hpp)
+    // Longest room name sent in the beacon (bytes of UTF-8; net::Beacon's limit).
+    inline constexpr size_t ROOM_NAME_MAX = 32;
+
+    // The last room name used for hosting, kept in <root>/room.txt ("" if none yet).
+    [[nodiscard]] std::string loadRoomName();
+    void saveRoomName(const std::string& name);
 
     enum MsgType : uint8_t
     {
-        MSG_HELLO     = 1, // u16 version, u8 nameLen, name
-        MSG_OFFER     = 2, // u8 format, u8 0, u16 length, u32 offer counter, data[length]
+        MSG_HELLO     = 1, // u16 version, u8 nameLen, name, u8 newest format this side holds
+        MSG_OFFER     = 2, // u8 count (1 = one slot, 30 = a box), u8 0, u32 offer counter,
+                           // then per slot: u8 format, u8 0, u16 length, data[length]
+                           //   format 0 (empty) with length 0: an empty slot to receive into
         MSG_WITHDRAW  = 3, // -
         MSG_CONFIRM   = 4, // u32 id(sender's offer), u32 id(receiver's offer)
         // 5 was UNCONFIRM: removed on purpose (confirmations are final for a pair)
@@ -53,6 +72,15 @@ namespace db::trade
                            //    90 s of silence until the sender's next message)
         // Unknown types are ignored, so older builds simply don't extend their limit.
     };
+
+    // What one side offers: one slot, or BOX_SLOTS slots (a whole box, in slot order).
+    using Offer = std::vector<Slot>;
+
+    [[nodiscard]] inline bool isBox(const Offer& o) { return o.size() == (size_t)BOX_SLOTS; }
+    // Pokemon in the offer (empty slots don't count).
+    [[nodiscard]] int pokemonCount(const Offer& o);
+    // Same size and the same bytes in every slot.
+    [[nodiscard]] bool sameOffer(const Offer& a, const Offer& b);
 
     class Session
     {
@@ -71,8 +99,11 @@ namespace db::trade
             Ended,      // left, disconnected or failed: see endReason()
         };
 
-        // Returns null (and sets err) if Wi-Fi isn't available.
-        static std::unique_ptr<Session> host(const std::string& myName, std::string& err);
+        // Returns null (and sets err) if Wi-Fi isn't available. `roomName` is what browsing
+        // systems see in their list (cut to ROOM_NAME_MAX bytes); `myName` is the trainer
+        // name the partner sees once connected.
+        static std::unique_ptr<Session> host(
+            const std::string& myName, const std::string& roomName, std::string& err);
         static std::unique_ptr<Session> browse(const std::string& myName, std::string& err);
         ~Session();
 
@@ -94,21 +125,29 @@ namespace db::trade
         [[nodiscard]] Phase phase() const { return state; }
         [[nodiscard]] const std::string& endReason() const { return reason; }
         [[nodiscard]] const std::string& partnerName() const { return partner; }
+        // The newest format the partner can hold (PK7 for a 3DS): offers to it must not
+        // contain anything newer - convert first (db_convert).
+        [[nodiscard]] PkxFormat partnerMaxFormat() const { return partnerMax; }
         [[nodiscard]] std::string localIp() const { return net::localIp(); }
         [[nodiscard]] const std::vector<net::Peer>& peers() const;
 
+        [[nodiscard]] const std::string& roomName() const { return room; }
+
         // ---- Offers (only while Trading and not locked)
-        // `acceptCheck` answers: could the Pokemon in `incoming` go where my offer comes from?
-        // Called whenever either offer changes.
-        void setAcceptCheck(std::function<bool(const Slot& incoming, std::string& why)> f);
+        // One slot (a Pokemon to trade or send, or an empty slot to receive a transfer into),
+        // or a whole box. `acceptCheck` answers: could `incoming` (the partner's offer, same
+        // size as mine) go where my offer comes from, slot by slot? Called whenever either
+        // offer changes, and only when both offers are the same kind.
+        void setAcceptCheck(std::function<bool(const Offer& incoming, std::string& why)> f);
         bool offer(const Slot& mine, std::string& why);
+        bool offerBox(const Offer& box, std::string& why); // exactly BOX_SLOTS slots
         void withdraw();
         // Confirm the current pair. False (with why) if there's nothing to confirm or the
         // partner's offer can't be received here. Final for this pair: to back out, withdraw.
         bool confirm(std::string& why);
 
-        [[nodiscard]] const std::optional<Slot>& myOffer() const { return mine; }
-        [[nodiscard]] const std::optional<Slot>& partnerOffer() const { return theirs; }
+        [[nodiscard]] const std::optional<Offer>& myOffer() const { return mine; }
+        [[nodiscard]] const std::optional<Offer>& partnerOffer() const { return theirs; }
         [[nodiscard]] bool partnerOfferOk() const { return theirsOk; }
         [[nodiscard]] const std::string& partnerOfferProblem() const { return theirsProblem; }
         [[nodiscard]] bool myConfirmed() const { return iConfirmed; }
@@ -130,6 +169,7 @@ namespace db::trade
         void tryLock();
         void tryCommit();
         void end(const std::string& why);
+        bool sendOffer(Offer o, std::string& why);
         // Gives queued bytes up to `ms` to leave (bounded wait while pendingSend()).
         void flushOutgoing(uint64_t ms);
         [[nodiscard]] uint32_t crcMine() const;
@@ -137,15 +177,15 @@ namespace db::trade
 
         Role myRole = Role::Host;
         Phase state = Phase::Waiting;
-        std::string myName, partner, reason, logPath;
+        std::string myName, room, partner, reason, logPath;
 
         std::unique_ptr<net::Beacon> beacon;
         std::unique_ptr<net::Discovery> discovery;
         net::Connection conn;
         bool helloSent = false, helloReceived = false;
 
-        std::function<bool(const Slot&, std::string&)> acceptCheck;
-        std::optional<Slot> mine, theirs;
+        std::function<bool(const Offer&, std::string&)> acceptCheck;
+        std::optional<Offer> mine, theirs;
         uint32_t mineCounter = 0, theirsCounter = 0; // per-offer counters (part of the id)
         uint32_t nextCounter = 0;
         bool theirsOk = false;
@@ -153,7 +193,8 @@ namespace db::trade
         bool iConfirmed = false, theyConfirmed = false;
         bool isLocked = false, partnerReady = false;
         std::string partnerLeft; // BYE that arrived after commit; ends the session afterwards
-        uint64_t lastPingSent = 0, lastHeard = 0; // heartbeat (osGetTime ms)
+        uint64_t lastPingSent = 0, lastHeard = 0; // heartbeat (platform::nowMs ms)
         bool partnerSaving = false; // got MSG_SAVING, nothing since: allow the long silence
+        PkxFormat partnerMax = PkxFormat::PK7; // from HELLO
     };
 }

@@ -13,7 +13,7 @@ namespace db
         std::string error; // human-readable reason when !ok
     };
 
-    // Writes sdmc:/3ds/DB/backups/<tag>_<YYYYMMDD_HHMMSS>/<fileName>, then re-reads it and
+    // Writes <root>/backups/<tag>_<YYYYMMDD_HHMMSS>/<fileName>, then re-reads it and
     // compares CRC32 against `data`. Only an ok result allows the caller to write the save.
     BackupResult createBackup(
         const std::string& tag, const std::string& fileName, const uint8_t* data, size_t len);

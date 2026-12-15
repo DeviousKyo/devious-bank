@@ -1,5 +1,6 @@
 #include "ui/db_app.hpp"
 #include "core/db_fs.hpp"
+#include "core/db_originals.hpp"
 #include "core/db_selftest.hpp"
 
 #include "utils/i18n.hpp"
@@ -140,6 +141,26 @@ namespace db
 
         std::string err;
         bank.load(fs::BANK_PATH, err);
+        if (bank.needsUpgrade())
+        {
+            // One time: bank format v1 -> v2, after a backup of the old file, verified.
+            progressFrame("Upgrading the bank file...");
+            std::string upErr;
+            if (!bank.upgradeIfNeeded(upErr))
+            {
+                err += (err.empty() ? "" : "\n") + upErr;
+            }
+        }
+        if (!bank.readOnly())
+        {
+            // One time: keep the original bytes of everything already in the bank.
+            progressFrame("Archiving the original Pokemon data...");
+            std::string swErr;
+            if (!originals::sweepOnce(bank, swErr))
+            {
+                err += (err.empty() ? "" : "\n") + swErr;
+            }
+        }
         storage = std::make_unique<Storage>(bank, nullptr);
 
         scan();
@@ -494,15 +515,40 @@ namespace db
         group.reset();
         clearSelection();
         tradeRef.reset();
+        tradeBox = false;
         shownMine.reset();
         shownTheirs.reset();
         tradeMineInfo   = ui::Summary{};
         tradeTheirsInfo = ui::Summary{};
-        peerCursor      = 0;
+        tradeMineIcons.fill(ui::ICON_NONE);
+        tradeTheirsIcons.fill(ui::ICON_NONE);
+        peerCursor = 0;
+
+        std::string room;
+        if (host)
+        {
+            // Name the room others will see in their list. Cancel = don't host.
+            std::string last = trade::loadRoomName();
+            if (last.empty()) last = trainerName() + "'s room";
+            SwkbdState kbd;
+            swkbdInit(&kbd, SWKBD_TYPE_NORMAL, 2, 20);
+            swkbdSetHintText(&kbd, "Name your trade room");
+            swkbdSetInitialText(&kbd, last.c_str());
+            swkbdSetValidation(&kbd, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
+            char buf[64] = {}; // 20 characters of UTF-8
+            if (swkbdInputText(&kbd, buf, sizeof(buf)) != SWKBD_BUTTON_CONFIRM)
+            {
+                state = State::BoxView;
+                setStatus("Hosting cancelled", col::DIM);
+                return;
+            }
+            room = buf;
+            trade::saveRoomName(room);
+        }
 
         progressFrame(host ? "Starting Wi-Fi..." : "Looking for trades on this Wi-Fi...");
         std::string err;
-        tradeSession = host ? trade::Session::host(trainerName(), err)
+        tradeSession = host ? trade::Session::host(trainerName(), room, err)
                             : trade::Session::browse(trainerName(), err);
         if (!tradeSession)
         {
@@ -513,15 +559,12 @@ namespace db
         // Closing the lid would drop Wi-Fi and stall the partner mid-trade (or mid-commit).
         // leaveTrade() and fini() allow sleep again.
         aptSetSleepAllowed(false);
-        // The received Pokemon goes where my offer comes from, so that slot's pane decides
-        // what can be received (the bank takes any generation; a save only its own).
+        // What's received goes where my offer comes from (one slot, or my box slot by slot),
+        // so that pane decides what can be received (the bank takes any generation; a save
+        // only its own, and Gen 1/2 only its own language family).
         tradeSession->setAcceptCheck(
-            [this](const Slot& incoming, std::string& why)
-            {
-                if (!tradeRef) return true;
-                if (storage->paneReadOnly(tradeRef->pane, &why)) return false;
-                return storage->accepts(tradeRef->pane, incoming, &why); // also JP/intl
-            });
+            [this](const trade::Offer& incoming, std::string& why)
+            { return !tradeRef || storage->canReceive(*tradeRef, tradeBox, incoming, why); });
         state = State::TradeWait;
     }
 
@@ -540,10 +583,13 @@ namespace db
         aptSetSleepAllowed(true);
         aptSetHomeAllowed(true); // pumpTrade blocks HOME while locked
         tradeRef.reset();
+        tradeBox = false;
         shownMine.reset();
         shownTheirs.reset();
         tradeMineInfo   = ui::Summary{};
         tradeTheirsInfo = ui::Summary{};
+        tradeMineIcons.fill(ui::ICON_NONE);
+        tradeTheirsIcons.fill(ui::ICON_NONE);
         invalidate();
         if (state == State::Message && !message.empty())
         {
@@ -587,22 +633,16 @@ namespace db
         if (!tradeSession->myOffer())
         {
             tradeRef.reset();
+            tradeBox = false;
         }
-        // Backstop: a live offer must always match the Pokemon in tradeRef's slot. If it ever
-        // doesn't (and we haven't locked yet), withdraw it before it can be traded.
-        if (const auto& mine = tradeSession->myOffer(); mine && !tradeSession->locked())
+        // Backstop: a live offer must always match what's in its slot(s). If it ever doesn't
+        // (and we haven't locked yet), withdraw it before it can be traded.
+        if (tradeSession->myOffer() && !tradeSession->locked() && !offerIntact())
         {
-            const bool intact =
-                tradeRef && storage->at(*tradeRef).format == mine->format &&
-                storage->at(*tradeRef).length == mine->length &&
-                std::equal(mine->data.begin(), mine->data.begin() + mine->length,
-                    storage->at(*tradeRef).data.begin());
-            if (!intact)
-            {
-                tradeSession->withdraw();
-                tradeRef.reset();
-                setStatus("Offer withdrawn: it no longer matched its slot", col::WARN);
-            }
+            tradeSession->withdraw();
+            tradeRef.reset();
+            tradeBox = false;
+            setStatus("Offer withdrawn: it no longer matched its slots", col::WARN);
         }
         if (tradeSession->phase() == Phase::Trading && state == State::TradeWait)
         {
@@ -616,26 +656,40 @@ namespace db
 
     void App::refreshTradeInfo()
     {
-        // Rebuild the two offer summaries only when an offer actually changed.
-        auto same = [](const std::optional<Slot>& a, const std::optional<Slot>& b)
+        // Rebuild the offer displays only when an offer actually changed: a summary for one
+        // slot, the 30 icons for a box.
+        auto same = [](const std::optional<trade::Offer>& a, const std::optional<trade::Offer>& b)
         {
             if (a.has_value() != b.has_value()) return false;
-            if (!a) return true;
-            return a->format == b->format && a->length == b->length &&
-                   std::equal(a->data.begin(), a->data.begin() + a->length, b->data.begin());
+            return !a || trade::sameOffer(*a, *b);
+        };
+        auto describe = [](const std::optional<trade::Offer>& o, ui::Summary& summary,
+                            std::array<int, BOX_SLOTS>& icons)
+        {
+            summary = ui::Summary{};
+            icons.fill(ui::ICON_NONE);
+            if (!o) return;
+            if (trade::isBox(*o))
+            {
+                for (int i = 0; i < BOX_SLOTS; i++) icons[i] = buildCell((*o)[i]).iconKey;
+            }
+            else if (!o->empty())
+            {
+                summary = buildSummary(o->front());
+            }
         };
         bool changed = false;
         if (!same(shownMine, tradeSession->myOffer()))
         {
-            shownMine     = tradeSession->myOffer();
-            tradeMineInfo = shownMine ? buildSummary(*shownMine) : ui::Summary{};
-            changed       = true;
+            shownMine = tradeSession->myOffer();
+            describe(shownMine, tradeMineInfo, tradeMineIcons);
+            changed = true;
         }
         if (!same(shownTheirs, tradeSession->partnerOffer()))
         {
-            shownTheirs     = tradeSession->partnerOffer();
-            tradeTheirsInfo = shownTheirs ? buildSummary(*shownTheirs) : ui::Summary{};
-            changed         = true;
+            shownTheirs = tradeSession->partnerOffer();
+            describe(shownTheirs, tradeTheirsInfo, tradeTheirsIcons);
+            changed = true;
         }
         if (changed)
         {
@@ -645,10 +699,10 @@ namespace db
 
     void App::applyTrade()
     {
-        const std::optional<Slot> outgoing = tradeSession->myOffer();
-        const std::optional<Slot> incoming = tradeSession->partnerOffer();
-        const std::string log              = tradeSession->tradeLogPath();
-        const std::string partner          = tradeSession->partnerName();
+        const std::optional<trade::Offer> outgoing = tradeSession->myOffer();
+        const std::optional<trade::Offer> incoming = tradeSession->partnerOffer();
+        const std::string log                      = tradeSession->tradeLogPath();
+        const std::string partner                  = tradeSession->partnerName();
         // A commit that lands while the "leave while locked?" menu is open goes to the trade
         // screen (or a message over it), not back to a leave option that no longer applies.
         if (state == State::Menu)
@@ -657,21 +711,31 @@ namespace db
         }
 
         std::string why;
-        bool ok = tradeRef && outgoing && incoming &&
-                  storage->tradeReplace(*tradeRef, *outgoing, *incoming, why);
+        bool ok = tradeRef && outgoing && incoming && outgoing->size() == incoming->size();
+        if (ok && tradeBox)
+        {
+            ok = storage->tradeReplaceBox(tradeRef->pane, tradeRef->box, *outgoing, *incoming, why);
+        }
+        else if (ok)
+        {
+            ok = storage->tradeReplace(*tradeRef, outgoing->front(), incoming->front(), why);
+        }
         tradeSession->completeCommit();
         tradeRef.reset();
+        tradeBox = false;
         invalidate();
 
         if (!ok)
         {
-            // The partner may have completed their side. Nothing is lost: both Pokemon are in
-            // the trade log on this SD card.
+            // The partner may have completed their side. Nothing is lost: every Pokemon
+            // involved is in the trade log on this SD card.
             showMessage("The trade couldn't be applied here: " + why +
-                            "\nBoth Pokemon were saved to " + log,
+                            "\nEvery Pokemon involved was saved to " + log,
                 true);
             return;
         }
+        const int sent = trade::pokemonCount(*outgoing);
+        const int got  = trade::pokemonCount(*incoming);
 
         // Like an in-game trade, a completed trade is saved right away. Saving blocks the
         // main loop for seconds: warn the partner first, then reset the heartbeat after, so
@@ -684,15 +748,88 @@ namespace db
         if (saved)
         {
             state = keep;
-            setStatus("Trade with " + partner + " complete and saved!", col::GOOD);
+            const auto n = [](int k) { return std::to_string(k) + " Pokemon"; };
+            const std::string what = sent && got ? "Traded " + n(sent) + " for " + n(got) + " with "
+                                     : sent      ? "Sent " + n(sent) + " to "
+                                                 : "Received " + n(got) + " from ";
+            setStatus(what + partner + " - saved!", col::GOOD);
         }
         else
         {
             state = keep;
             showMessage("Traded, but saving failed: " + err +
-                            "\nThe received Pokemon is in your box (unsaved) and both Pokemon "
-                            "are in " + log + ". Use START > Save to try again.",
+                            "\nWhat you received is in your box (unsaved), and every Pokemon "
+                            "involved is in " + log + ". Use START > Save to try again.",
                 true);
+        }
+    }
+
+    trade::Offer App::currentOffer()
+    {
+        trade::Offer o;
+        if (!tradeRef)
+        {
+            return o;
+        }
+        if (tradeBox)
+        {
+            const Box& b = storage->box(tradeRef->pane, tradeRef->box);
+            o.assign(b.slots.begin(), b.slots.end());
+        }
+        else
+        {
+            o.push_back(storage->at(*tradeRef));
+        }
+        return o;
+    }
+
+    bool App::offerIntact()
+    {
+        const auto& mine = tradeSession->myOffer();
+        return tradeRef && mine && trade::sameOffer(*mine, currentOffer());
+    }
+
+    void App::offerHere(bool wholeBox)
+    {
+        std::string why;
+        const SlotRef here = cursorRef();
+        if (tradeSession->locked())
+        {
+            setStatus("Locked in - waiting for your partner", col::DIM);
+            return;
+        }
+        if (storage->paneReadOnly(here.pane, &why))
+        {
+            setStatus("Can't trade from here: " + why, col::WARN);
+            return;
+        }
+        // tradeRef / tradeBox must always describe the live offer. Set them for the accept
+        // check during the offer; if it fails, the previous offer is still live, so put them
+        // back (clearing them could let a Pokemon be duplicated).
+        const std::optional<SlotRef> prevRef = tradeRef;
+        const bool prevBox                   = tradeBox;
+        tradeRef                             = here;
+        tradeBox                             = wholeBox;
+        const trade::Offer o                 = currentOffer();
+        const bool ok = wholeBox ? tradeSession->offerBox(o, why) : tradeSession->offer(o[0], why);
+        if (!ok)
+        {
+            tradeRef = prevRef;
+            tradeBox = prevBox;
+            setStatus(why, col::WARN);
+            return;
+        }
+        if (wholeBox)
+        {
+            setStatus("Offered this box (" + std::to_string(trade::pokemonCount(o)) +
+                          " Pokemon). Press Y when ready.",
+                col::GOOD);
+        }
+        else
+        {
+            setStatus(o[0].empty() ? "This empty slot will receive. Press Y when ready."
+                                   : "Offered. Press Y when you're happy with the trade.",
+                col::GOOD);
         }
     }
 
@@ -772,53 +909,16 @@ namespace db
         if (repeat & (KEY_R | KEY_ZR)) changeBox(+1);
         if (down & KEY_SELECT) togglePane();
 
-        if (down & KEY_A)
-        {
-            std::string why;
-            const SlotRef here = cursorRef();
-            const Slot& s      = storage->at(here);
-            if (tradeSession->locked())
-            {
-                setStatus("Locked in - waiting for your partner", col::DIM);
-            }
-            else if (s.empty())
-            {
-                setStatus("Pick a Pokemon to offer", col::DIM);
-            }
-            else if (storage->paneReadOnly(here.pane, &why))
-            {
-                setStatus("Can't trade from here: " + why, col::WARN);
-            }
-            else
-            {
-                // tradeRef must always name the slot of the offer that is live. Set it for the
-                // accept check during offer(); if offer() fails, the previous offer is still
-                // live, so put its slot back (clearing it here could duplicate a Pokemon).
-                const std::optional<SlotRef> previous = tradeRef;
-                tradeRef                              = here;
-                if (tradeSession->offer(s, why))
-                {
-                    setStatus("Offered. Press Y when you're happy with the trade.", col::GOOD);
-                }
-                else
-                {
-                    tradeRef = previous;
-                    setStatus(why, col::WARN);
-                }
-            }
-        }
+        // A: this slot (a Pokemon, or empty to receive). X: this whole box, slot by slot.
+        if (down & KEY_A) offerHere(false);
+        if (down & KEY_X) offerHere(true);
         if (down & KEY_Y)
         {
             std::string why;
-            // Last check before promising anything: my offer is still in its slot.
-            const auto& mine = tradeSession->myOffer();
-            const bool intact =
-                tradeRef && mine && storage->at(*tradeRef).length == mine->length &&
-                std::equal(mine->data.begin(), mine->data.begin() + mine->length,
-                    storage->at(*tradeRef).data.begin());
-            if (!intact)
+            // Last check before promising anything: my offer is still in its slot(s).
+            if (!offerIntact())
             {
-                setStatus("Offer a Pokemon first (A)", col::WARN);
+                setStatus("Make an offer first: A one slot, X the whole box", col::WARN);
             }
             else if (tradeSession->confirm(why))
             {
@@ -847,6 +947,7 @@ namespace db
             {
                 tradeSession->withdraw();
                 tradeRef.reset();
+                tradeBox = false;
                 setStatus("Offer withdrawn", col::DIM);
             }
             else
@@ -1421,6 +1522,8 @@ namespace db
             keep.insert(summary.iconKey);
             keep.insert(tradeMineInfo.iconKey);   // trade offers shown on the top screen
             keep.insert(tradeTheirsInfo.iconKey);
+            keep.insert(tradeMineIcons.begin(), tradeMineIcons.end()); // box offers
+            keep.insert(tradeTheirsIcons.begin(), tradeTheirsIcons.end());
             if (held) keep.insert(heldIcon);
             if (group) keep.insert(group->iconKeys.begin(), group->iconKeys.end());
             icons.retainOnly(keep);
@@ -1711,8 +1814,8 @@ namespace db
             hint = tradeSession->locked()
                        ? "Locked in - waiting for your partner  B leave (asks first)"
                        : (tradeSession->myOffer()
-                              ? "A offer a different one  Y confirm trade  B withdraw offer"
-                              : "A offer the Pokemon under the cursor  B leave the trade");
+                              ? "A/X offer something else  Y confirm  B withdraw"
+                              : "A offer slot (empty=receive)  X offer box  B leave");
         else if (group)
             hint = "Holding " + std::to_string(group->slots.size()) +
                    ": A place (cursor = top-left)  X send  B put back";
@@ -1800,7 +1903,7 @@ namespace db
             const bool hover  = i == cur;
 
             const bool offered = tradeRef && tradeRef->pane == pane && tradeRef->box == bi &&
-                                 tradeRef->slot == i;
+                                 (tradeBox || tradeRef->slot == i);
             // Outline drawn behind the tile so it reads as a border.
             if (offered)
                 gfx.rect(x - 3, y - 3, TILE_W + 6, TILE_H + 6, col::MODE_GROUP); // on offer
@@ -1931,9 +2034,11 @@ namespace db
         }
         else if (host)
         {
-            gfx.text(TOP_W / 2, 50, 0.6f, col::TEXT, "Waiting for a partner...", Align::Center);
+            gfx.text(TOP_W / 2, 30, 0.6f, col::CURSOR, tradeSession->roomName(), Align::Center,
+                TOP_W - 20);
+            gfx.text(TOP_W / 2, 56, 0.5f, col::TEXT, "Waiting for a partner...", Align::Center);
             gfx.text(TOP_W / 2, 84, 0.45f, col::DIM,
-                "On the other 3DS: Devious Bank > START > Trade over Wi-Fi: join",
+                "On the other system: Devious Bank > Trade: join, pick this room",
                 Align::Center, TOP_W - 20);
             gfx.text(TOP_W / 2, 120, 0.45f, col::DIM, "If it doesn't show up there, type this IP:",
                 Align::Center);
@@ -1942,7 +2047,7 @@ namespace db
         else
         {
             const auto& peers = tradeSession->peers();
-            gfx.text(12, 26, 0.48f, col::TEXT, "Trades on this Wi-Fi:");
+            gfx.text(12, 26, 0.48f, col::TEXT, "Trade rooms on this Wi-Fi:");
             if (peers.empty())
             {
                 gfx.text(TOP_W / 2, 90, 0.45f, col::DIM, "Looking... (the other 3DS must be hosting)",
@@ -1957,7 +2062,7 @@ namespace db
                     gfx.rect(10, y - 2, 4, 20, col::CURSOR);
                 }
                 gfx.text(22, y, 0.48f, col::TEXT,
-                    (peers[i].name.empty() ? std::string("Trainer") : peers[i].name), Align::Left,
+                    (peers[i].name.empty() ? std::string("Room") : peers[i].name), Align::Left,
                     220);
                 gfx.text(TOP_W - 20, y + 1, 0.42f, col::DIM, peers[i].ip, Align::Right);
             }
@@ -1987,14 +2092,24 @@ namespace db
         gfx.gradient(0, 0, TOP_W, SCREEN_H, col::BG, rgba(0x18, 0x19, 0x22));
         gfx.rect(0, 0, TOP_W, TOP_HEADER_H, col::PANEL);
         const std::string partner = tradeSession ? tradeSession->partnerName() : "";
-        gfx.text(8, 2, 0.5f, col::TEXT, "Trading with " + partner, Align::Left, 300);
         if (!tradeSession)
         {
+            gfx.text(8, 2, 0.5f, col::TEXT, "Trading", Align::Left, 300);
             return;
         }
+        const auto& mineOffer   = tradeSession->myOffer();
+        const auto& theirsOffer = tradeSession->partnerOffer();
+        // Only one side sending anything = a one-way transfer.
+        const int sent      = mineOffer ? trade::pokemonCount(*mineOffer) : 0;
+        const int got       = theirsOffer ? trade::pokemonCount(*theirsOffer) : 0;
+        const bool transfer = mineOffer && theirsOffer && ((sent == 0) != (got == 0));
+        gfx.text(8, 2, 0.5f, col::TEXT, (transfer ? "Transfer with " : "Trading with ") + partner,
+            Align::Left, 300);
 
         // Two panels: your offer | partner's offer.
-        auto panel = [&](float x, const char* heading, const ui::Summary& s, bool confirmed,
+        auto panel = [&](float x, const std::string& heading,
+                         const std::optional<trade::Offer>& offer, const ui::Summary& s,
+                         const std::array<int, BOX_SLOTS>& boxIcons, bool confirmed, bool mine,
                          const std::string& problem)
         {
             const float w = TOP_W / 2 - 12;
@@ -2005,10 +2120,44 @@ namespace db
             {
                 gfx.text(x + w - 6, 27, 0.42f, col::TEXT, "Confirmed", Align::Right);
             }
-            if (!s.present)
+            if (offer && trade::isBox(*offer))
             {
-                gfx.text(x + w / 2, 110, 0.45f, col::DIM, "No Pokemon offered yet",
+                // The whole box as a mini grid; empty slots are where the other side's land.
+                gfx.text(x + w / 2, 47, 0.4f, col::MODE_SELECT,
+                    "Whole box: " + std::to_string(trade::pokemonCount(*offer)) + " Pokemon",
                     Align::Center, w - 10);
+                const float gx = x + (w - BOX_COLS * 28.0f) / 2, gy = 64;
+                for (int i = 0; i < BOX_SLOTS; i++)
+                {
+                    const float cx = gx + (i % BOX_COLS) * 28.0f, cy = gy + (i / BOX_COLS) * 24.0f;
+                    gfx.rect(cx, cy, 26, 22, col::CELL);
+                    if (const C2D_Image* img = icons.get(boxIcons[i]))
+                    {
+                        gfx.image(*img, cx, cy, 0.4f);
+                    }
+                }
+                if (!problem.empty())
+                {
+                    gfx.text(x + 6, 200, 0.36f, col::WARN, problem, Align::Left, w - 12);
+                }
+                return;
+            }
+            if (!offer || offer->empty() || offer->front().empty() || !s.present)
+            {
+                const char* line1 = !offer      ? "Nothing chosen yet"
+                                    : mine      ? "Receiving into an"
+                                                : "Will receive";
+                const char* line2 = !offer      ? ""
+                                    : mine      ? "empty slot"
+                                                : "(a transfer)";
+                gfx.text(x + w / 2, 96, 0.45f, offer ? col::MODE_SELECT : col::DIM, line1,
+                    Align::Center, w - 10);
+                gfx.text(x + w / 2, 114, 0.45f, offer ? col::MODE_SELECT : col::DIM, line2,
+                    Align::Center, w - 10);
+                if (!problem.empty())
+                {
+                    gfx.text(x + 6, 200, 0.36f, col::WARN, problem, Align::Left, w - 12);
+                }
                 return;
             }
             if (const C2D_Image* img = icons.get(s.iconKey))
@@ -2028,12 +2177,14 @@ namespace db
                 gfx.text(x + 6, 200, 0.36f, col::WARN, problem, Align::Left, w - 12);
             }
         };
-        panel(8, "You offer", tradeMineInfo, tradeSession->myConfirmed(), "");
-        panel(TOP_W / 2 + 4, (partner + " offers").c_str(), tradeTheirsInfo,
-            tradeSession->partnerConfirmed(),
-            tradeSession->partnerOffer() && !tradeSession->partnerOfferOk()
-                ? "Can't receive: " + tradeSession->partnerOfferProblem()
-                : "");
+        panel(8, "You", mineOffer, tradeMineInfo, tradeMineIcons, tradeSession->myConfirmed(),
+            true, "");
+        // Shown even with no offer: a rejected offer is cleared but keeps its reason.
+        panel(TOP_W / 2 + 4, partner, theirsOffer, tradeTheirsInfo, tradeTheirsIcons,
+            tradeSession->partnerConfirmed(), false,
+            tradeSession->partnerOfferOk() || tradeSession->partnerOfferProblem().empty()
+                ? ""
+                : "Can't receive: " + tradeSession->partnerOfferProblem());
     }
 
     // ---- Overlays ------------------------------------------------------------------------

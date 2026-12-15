@@ -1,10 +1,12 @@
 // Game save access: discovery, load (+ mandatory verified backup) and write-back.
+// 3DS implementation: source/platform/3ds/db_save.cpp. The Switch build has no game saves
+// yet (source/platform/switch/db_save_switch.cpp lists none).
 //
 // Three places a save can come from:
 //   - TitleArchive: a 3DS title's save archive (Gen 6/7 retail carts and digital copies,
 //                   Gen 1/2 Virtual Console). Read/written through FS:USER.
 //   - DsCart:       a Gen 4/5 DS cartridge in the game card slot, over SPI (db_dscart).
-//   - SdFile:       a .sav file in sdmc:/3ds/DB/saves/ (Gen 3 GBA dumps, Gen 4/5 DS saves
+//   - SdFile:       a .sav file in <root>/saves/ (Gen 3 GBA dumps, Gen 4/5 DS saves
 //                   from flashcarts/emulators, or any of the above).
 //
 // Party Pokemon are never edited: only box slots are written, and commit() refuses to
@@ -15,7 +17,7 @@
 #include "core/db_slot.hpp"
 #include "sav/Sav.hpp"
 
-#include <3ds.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,7 +34,7 @@ namespace db
     struct SaveLocation
     {
         SaveMedium medium     = SaveMedium::SdFile;
-        FS_MediaType media    = MEDIATYPE_SD; // TitleArchive only
+        uint32_t media        = 1;            // TitleArchive only: FS_MediaType (1 = SD)
         uint64_t titleId      = 0;            // TitleArchive only
         dscart::CartInfo cart;                // DsCart only
         std::string path;                     // file inside the archive, SD path, or game code
@@ -94,7 +96,7 @@ namespace db
 
         SaveLocation loc;
         std::vector<uint8_t> onMedium; // exact bytes last read from / written to the medium
-        std::shared_ptr<u8[]> buffer;
+        std::shared_ptr<uint8_t[]> buffer;
         size_t size = 0;
         std::unique_ptr<pksm::Sav> sav;
         PkxFormat fmt = PkxFormat::Empty;

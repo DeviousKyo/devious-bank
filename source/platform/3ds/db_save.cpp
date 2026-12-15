@@ -5,6 +5,8 @@
 #include "sav/SaveRecognition.hpp"
 #include "utils/i18n.hpp"
 
+#include <3ds.h>
+
 #include <algorithm>
 #include <cstring>
 #include <dirent.h>
@@ -341,7 +343,7 @@ namespace db
                 return dscart::detect(now, err) && now.gameCode == loc.cart.gameCode &&
                        now.chipType == loc.cart.chipType && dscart::read(now, out, err);
             }
-            Archive arch(loc.media, loc.titleId);
+            Archive arch((FS_MediaType)loc.media, loc.titleId);
             return arch && archiveRead(arch.get(), loc.path, out);
         }
 
@@ -358,7 +360,7 @@ namespace db
             {
                 return dscart::write(loc.cart, data, len, expected, err);
             }
-            Archive arch(loc.media, loc.titleId);
+            Archive arch((FS_MediaType)loc.media, loc.titleId);
             return arch && archiveWrite(arch.get(), loc.path, data, len);
         }
     }

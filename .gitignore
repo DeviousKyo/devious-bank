@@ -17,3 +17,8 @@ desktop.ini
 
 # CIA tools (downloaded locally: makerom, bannertool)
 tools/bin/
+
+# Switch build output
+switch/build/
+*.nro
+*.nacp

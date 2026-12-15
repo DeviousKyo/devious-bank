@@ -7,6 +7,8 @@
 #include "pkx/PK5.hpp"
 #include "pkx/PK6.hpp"
 #include "pkx/PK7.hpp"
+#include "pkx/PK8.hpp"
+#include "pkx/PK9.hpp"
 
 #include <algorithm>
 
@@ -23,6 +25,8 @@ namespace db
             case PkxFormat::PK5: return "PK5";
             case PkxFormat::PK6: return "PK6";
             case PkxFormat::PK7: return "PK7";
+            case PkxFormat::PK8: return "PK8";
+            case PkxFormat::PK9: return "PK9";
             case PkxFormat::Empty: break;
         }
         return "---";
@@ -41,6 +45,15 @@ namespace db
         return true;
     }
 
+    bool slotFormatFromGeneration(pksm::Generation g, PkxFormat& out)
+    {
+        if (formatFromGeneration(g, out)) return true;
+        if (g == pksm::Generation::EIGHT) out = PkxFormat::PK8;
+        else if (g == pksm::Generation::NINE) out = PkxFormat::PK9;
+        else return false; // LGPE: out of scope
+        return true;
+    }
+
     pksm::Generation formatToGeneration(PkxFormat f)
     {
         switch (f)
@@ -51,6 +64,8 @@ namespace db
             case PkxFormat::PK4: return pksm::Generation::FOUR;
             case PkxFormat::PK5: return pksm::Generation::FIVE;
             case PkxFormat::PK6: return pksm::Generation::SIX;
+            case PkxFormat::PK8: return pksm::Generation::EIGHT;
+            case PkxFormat::PK9: return pksm::Generation::NINE;
             default:             return pksm::Generation::SEVEN;
         }
     }
@@ -70,6 +85,8 @@ namespace db
             case PkxFormat::PK5: return length == pksm::PK5::BOX_LENGTH;
             case PkxFormat::PK6: return length == pksm::PK6::BOX_LENGTH;
             case PkxFormat::PK7: return length == pksm::PK7::BOX_LENGTH;
+            case PkxFormat::PK8: return length == pksm::PK8::BOX_LENGTH;
+            case PkxFormat::PK9: return length == pksm::PK9::BOX_LENGTH;
             case PkxFormat::Empty: return length == 0;
         }
         return false;
@@ -84,6 +101,8 @@ namespace db
             case PkxFormat::PK5: return pksm::PK5::BOX_LENGTH;
             case PkxFormat::PK6: return pksm::PK6::BOX_LENGTH;
             case PkxFormat::PK7: return pksm::PK7::BOX_LENGTH;
+            case PkxFormat::PK8: return pksm::PK8::BOX_LENGTH;
+            case PkxFormat::PK9: return pksm::PK9::BOX_LENGTH;
             default:             return current; // Gen 1/2: keep the "with names" record whole
         }
     }
@@ -131,7 +150,7 @@ namespace db
     {
         Slot s;
         PkxFormat f;
-        if (!formatFromGeneration(pk.generation(), f))
+        if (!slotFormatFromGeneration(pk.generation(), f))
         {
             return s; // empty
         }

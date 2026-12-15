@@ -1,9 +1,13 @@
 #include "core/db_selftest.hpp"
 
 #include "core/db_bank.hpp"
+#include "core/db_convert.hpp"
 #include "core/db_fs.hpp"
 #include "core/db_slot.hpp"
 #include "core/db_storage.hpp"
+
+#include "pkx/PK7.hpp"
+#include "utils/DateTime.hpp"
 
 #include <dirent.h>
 #include <unistd.h>
@@ -735,6 +739,152 @@ namespace db::selftest
             return "";
         }
 
+        // A version 1 bank file (232-byte slot data) must load unchanged and come out of
+        // serialize() as version 2 with every slot byte for byte the same.
+        std::string testBankV1Upgrade()
+        {
+            constexpr size_t REC = Bank::V1_SLOT_RECORD_SIZE; // 236
+            constexpr int BOXES  = 2;
+            std::vector<uint8_t> v1(Bank::HEADER_SIZE + BOXES * (Bank::BOX_NAME_SIZE + BOX_SLOTS * REC), 0);
+            auto w16 = [&](size_t o, uint16_t v) { v1[o] = v & 0xFF; v1[o + 1] = v >> 8; };
+            auto w32 = [&](size_t o, uint32_t v) { for (int i = 0; i < 4; i++) v1[o + i] = (v >> (8 * i)) & 0xFF; };
+            w32(0, Bank::MAGIC);
+            w16(4, 1);
+            w16(6, BOXES);
+            w32(8, (uint32_t)REC);
+            const Slot a = makeSlot(PkxFormat::PK7, 232, 0x31);
+            const Slot b = makeSlot(PkxFormat::PK3, 80, 0x52);
+            auto put = [&](int box, int slot, const Slot& s)
+            {
+                const size_t o = Bank::HEADER_SIZE + box * (Bank::BOX_NAME_SIZE + BOX_SLOTS * REC) +
+                                 Bank::BOX_NAME_SIZE + slot * REC;
+                v1[o]     = (uint8_t)s.format;
+                v1[o + 1] = s.flags;
+                w16(o + 2, s.length);
+                std::memcpy(&v1[o + 4], s.data.data(), s.length);
+            };
+            std::memcpy(&v1[Bank::HEADER_SIZE], "Old box", 7);
+            put(0, 0, a);
+            put(1, 29, b);
+            w32(0x0C, fs::crc32(v1.data() + Bank::HEADER_SIZE, v1.size() - Bank::HEADER_SIZE));
+
+            Bank bank;
+            std::string err;
+            if (!bank.deserialize(v1, err))
+            {
+                return "v1 file rejected: " + err;
+            }
+            if (!bank.needsUpgrade())
+            {
+                return "v1 file not marked for upgrade";
+            }
+            const auto v2 = bank.serialize();
+            if (v2.size() != Bank::HEADER_SIZE + BOXES * Bank::BOX_RECORD_SIZE ||
+                v2[4] != Bank::VERSION)
+            {
+                return "serialize() didn't write version 2";
+            }
+            Bank back;
+            if (!back.deserialize(v2, err))
+            {
+                return "v2 image rejected: " + err;
+            }
+            if (back.needsUpgrade())
+            {
+                return "v2 file marked for upgrade";
+            }
+            if (back.box(0).name != "Old box" || !sameSlot(back.box(0).slots[0], a) ||
+                !sameSlot(back.box(1).slots[29], b) || !back.box(0).slots[1].empty())
+            {
+                return "slots changed in the upgrade";
+            }
+            return "";
+        }
+
+        // PK8 / PK9 are Switch-only: on a 3DS such a slot is locked and refused everywhere.
+        std::string testFormatLimit()
+        {
+            Bank bank;
+            if (auto e = freshBank(bank); !e.empty())
+            {
+                return e;
+            }
+            Storage st(bank, nullptr);
+            const Slot pk9 = makeSlot(PkxFormat::PK9, 0x148, 0x19);
+            std::string why;
+            const bool here = MAX_FORMAT_HERE >= PkxFormat::PK9;
+            if (pk9.foreign() == here || pk9.movable() != here || pk9.writable() != here)
+            {
+                return "PK9 slot lock state is wrong for this system";
+            }
+            if (st.accepts(Pane::Bank, pk9.format, &why) != here)
+            {
+                return "bank accept rule for PK9 is wrong for this system";
+            }
+            if (!validLength(PkxFormat::PK9, 0x148) || !validLength(PkxFormat::PK8, 0x148) ||
+                validLength(PkxFormat::PK9, 0x158))
+            {
+                return "PK8/PK9 lengths";
+            }
+            return "";
+        }
+
+#if defined(__SWITCH__)
+        // A real PK7 -> PK9 -> PK7 round trip through PKSM-Core and our PK8 -> PK7 step.
+        std::string testConvertRoundTrip()
+        {
+            auto pk7 = pksm::PKX::getPKM<pksm::PK7>(nullptr, pksm::PK7::BOX_LENGTH);
+            pk7->species(pksm::Species::Pikachu);
+            pk7->PID(0x12345678);
+            pk7->encryptionConstant(0x9ABCDEF0);
+            pk7->TID(12345);
+            pk7->SID(54321);
+            pk7->experience(1000);
+            pk7->setAbility(0);
+            pk7->nature(pksm::Nature::Timid);
+            pk7->move(0, pksm::Move::Thunderbolt);
+            pk7->iv(pksm::Stat::SPD, 31);
+            pk7->ball(pksm::Ball::Poke);
+            pk7->version(pksm::GameVersion::UM);
+            pk7->language(pksm::Language::ENG);
+            pk7->otName("TEST");
+            pk7->nickname("Pikachu");
+            pk7->metLocation(30001);
+            pk7->metDate(Date(1, 1, 2020)); // day, month, year
+            pk7->refreshChecksum();
+            const Slot in = Slot::fromPkx(*pk7);
+            if (in.format != PkxFormat::PK7 || (in.flags & SLOT_CORRUPT))
+            {
+                return "test PK7 didn't build";
+            }
+            convert::Trainer t;
+            Slot up, down;
+            std::string why;
+            if (!convert::toPK9(in, t, up, why))
+            {
+                return "PK7 -> PK9: " + why;
+            }
+            auto p9 = up.toPkx();
+            if (up.format != PkxFormat::PK9 || !p9 || p9->species() != pksm::Species::Pikachu ||
+                p9->PID() != 0x12345678)
+            {
+                return "PK9 lost species or PID";
+            }
+            if (!convert::toPK7(up, t, down, why))
+            {
+                return "PK9 -> PK7: " + why;
+            }
+            auto p7 = down.toPkx();
+            if (down.format != PkxFormat::PK7 || !p7 || p7->species() != pksm::Species::Pikachu ||
+                p7->PID() != 0x12345678 || p7->move(0) != pksm::Move::Thunderbolt ||
+                p7->iv(pksm::Stat::SPD) != 31 || p7->version() != pksm::GameVersion::UM)
+            {
+                return "PK7 lost data in the round trip";
+            }
+            return "";
+        }
+#endif
+
         void run(std::vector<Result>& out, const char* name, std::string (*fn)())
         {
             Result r{name, false, ""};
@@ -781,6 +931,11 @@ namespace db::selftest
         run(out, "Storage findEmpty order + wrap", testStorageFindEmpty);
         run(out, "Storage refuses corrupt slots", testStorageCorrupt);
         run(out, "validLength table", testValidLength);
+        run(out, "Bank v1 file upgrades to v2 unchanged", testBankV1Upgrade);
+        run(out, "PK8/PK9 limits for this system", testFormatLimit);
+#if defined(__SWITCH__)
+        run(out, "Convert PK7 -> PK9 -> PK7 round trip", testConvertRoundTrip);
+#endif
 
         try
         {

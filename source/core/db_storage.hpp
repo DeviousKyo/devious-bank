@@ -56,8 +56,24 @@ namespace db
 
         // Completes a trade on this side: the Pokemon at `where` must still be exactly
         // `outgoing` (what was offered), and is replaced by `incoming`. All checks first.
+        // Transfers: either side may be empty (an empty `outgoing` means this side offered
+        // an empty slot to receive into; an empty `incoming` empties the sender's slot).
         bool tradeReplace(const SlotRef& where, const Slot& outgoing, const Slot& incoming,
             std::string& why);
+        // The same for a whole box, slot by slot: every slot must still be exactly
+        // outgoing[i], and every incoming[i] must fit there. All checks run first; either the
+        // whole box is replaced or nothing changes.
+        bool tradeReplaceBox(Pane p, int box, const std::vector<Slot>& outgoing,
+            const std::vector<Slot>& incoming, std::string& why);
+        // While trading: could `incoming` land where my offer comes from? One slot at
+        // `where`, or (wholeBox) the whole box `where.box`, matched by slot. Slots where
+        // nothing moves are skipped.
+        [[nodiscard]] bool canReceive(const SlotRef& where, bool wholeBox,
+            const std::vector<Slot>& incoming, std::string& why);
+        // Puts a converted Pokemon in place of the one it was made from. `before` must still
+        // be exactly what's in the slot. (The caller archives the original first.)
+        bool replaceConverted(
+            const SlotRef& where, const Slot& before, const Slot& after, std::string& why);
 
         // Up to `count` empty, writable slots in a pane, scanning from `startBox` and
         // wrapping around. Returns fewer if the pane doesn't have room.
@@ -67,6 +83,8 @@ namespace db
 
     private:
         void markDirty(const SlotRef& r);
+        // Archives a Pokemon about to move from the game save into the bank (db_originals).
+        bool archiveIntoBank(const Slot& s, std::string& why);
 
         Bank& bank;
         SaveSource* save;
