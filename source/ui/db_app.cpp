@@ -2,7 +2,7 @@
 #include "core/db_fs.hpp"
 #include "core/db_originals.hpp"
 #include "core/db_selftest.hpp"
-
+#include "core/db_audio.hpp"
 #include "utils/i18n.hpp"
 
 #include <algorithm>
@@ -114,6 +114,7 @@ namespace db
             return false;
         }
         romfsUp = true;
+	audio::start("romfs:/snd.wav");
         if (R_SUCCEEDED(amInit()))
         {
             amUp = true; // without AM, only SD .sav files are listed
@@ -197,7 +198,8 @@ namespace db
             amExit();
             amUp = false;
         }
-        if (romfsUp)
+	audio::stop();
+	if (romfsUp)
         {
             romfsExit();
             romfsUp = false;
