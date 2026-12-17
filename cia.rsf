@@ -73,6 +73,10 @@ AccessControlInfo:
   CanAccessCore2                : false
   # Lets the app open other games' save data (the whole point of the app).
   UseOtherVariationSaveData     : true
+  # DSP memory: ndsp (background music) writes here. Without this mapping the .cia
+  # crashes inside ndspInit; the .3dsx doesn't need it because the Homebrew Launcher maps it.
+  IORegisterMapping:
+   - 0x1FF00000-0x1FF7FFFF
   MemoryMapping:
    - 0x1F000000-0x1F5FFFFF:r # VRAM
   SystemCallAccess:
